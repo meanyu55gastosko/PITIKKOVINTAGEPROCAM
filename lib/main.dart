@@ -824,6 +824,7 @@ class _SmartVintageCameraTabState extends State<SmartVintageCameraTab> {
   bool _isRecording = false;
   bool _isProcessingFrame = false;
   bool _showGrid = true;
+  bool _isMirrored = true;
   bool _portraitBokehOn = false;
   bool _beautySmoothOn = true;
   bool _cinemaBarsOn = false;
@@ -1091,7 +1092,8 @@ class _SmartVintageCameraTabState extends State<SmartVintageCameraTab> {
     _faceDetector = FaceDetector(
       options: FaceDetectorOptions(
         enableClassification: true,
-        performanceMode: FaceDetectorMode.fast,
+        performanceMode: FaceDetectorMode.accurate,
+        minFaceSize: 0.03, // Para ma-detect ang mukha kahit malayo / full-body
       ),
     );
   }
@@ -1461,53 +1463,76 @@ class _SmartVintageCameraTabState extends State<SmartVintageCameraTab> {
     }
   }
 
-  Future _analyzeFrameForProAngle(CameraImage image) async {
+  Future<void> _analyzeFrameForProAngle(CameraImage image) async {
     _isProcessingFrame = true;
     try {
-      if (DateTime.now().difference(_lastAutoCapture).inSeconds < 3) {
-        _isProcessingFrame = false;
+      final inputImage = _convertCameraImage(image);
+      if (inputImage == null) return;
+
+      final faces = await _faceDetector.processImage(inputImage);
+      if (!mounted || !_isRecording) return;
+
+      if (faces.isEmpty) {
+        setState(() {
+          _aiStatusHint = "AI Cam • Itapat ang mukha sa camera...";
+        });
         return;
       }
-      final inputImage = _convertCameraImage(image);
-      if (inputImage != null) {
-        final faces = await _faceDetector.processImage(inputImage);
-        for (final face in faces) {
-          final double smile = face.smilingProbability ?? 0.0;
-          final double leftEye = face.leftEyeOpenProbability ?? 0.0;
-          final double rightEye = face.rightEyeOpenProbability ?? 0.0;
+      // Hanapin ang pinakamalaking ngiti sa lahat ng nakitang mukha (kahit malayo o group shot)
+      double bestSmile = 0.0;
+      double bestAngleY = 90.0;
+      for (final f in faces) {
+        final double s = f.smilingProbability ?? 0.0;
+        if (s >= bestSmile) {
+          bestSmile = s;
+          bestAngleY = (f.headEulerAngleY ?? 0.0).abs();
+        }
+      }
+
+      // 0.38 threshold para madaling ma-trigger kahit malayo ang mukha
+      if (bestSmile > 0.38 && bestAngleY < 35) {
+        final now = DateTime.now();
+        if (now.difference(_lastAutoCapture).inSeconds >= 3) {
+          _lastAutoCapture = now;
+          _autoCapturedCount++;
+
           if (mounted) {
             setState(() {
-              _aiStatusHint = smile > 0.4
-                  ? "Ngiti pa! (${(smile * 100).toInt()}%)"
-                  : "AI Active • Ngiti na para sa pitik!";
+              _aiStatusHint =
+                  "Smile Detected! (${(bestSmile * 100).round()}%) • Shot #$_autoCapturedCount";
             });
           }
-          if (smile > 0.65 && leftEye > 0.7 && rightEye > 0.7) {
-            _lastAutoCapture = DateTime.now();
-            img.Image? converted = _convertYUV420ToImage(image);
-            if (converted != null) {
-              final int angle =
-                  widget.cameras[_selectedCameraIndex].sensorOrientation;
-              converted = img.copyRotate(converted, angle: angle);
-              if (widget.cameras[_selectedCameraIndex].lensDirection ==
-                  CameraLensDirection.front) {
-                converted = img.flipHorizontal(converted);
-              }
-              await _processAndSaveVintageImage(converted, isAiAuto: true);
-            }
-            break;
+
+          final img.Image? frameImg = _convertYUV420ToImage(image);
+          if (frameImg != null) {
+            final int rot = _controller?.description.sensorOrientation ?? 0;
+            final img.Image oriented =
+                rot != 0 ? img.copyRotate(frameImg, angle: rot) : frameImg;
+            await _processAndSaveVintageImage(oriented, isAiAuto: true);
           }
+        }
+      } else {
+        if (mounted) {
+          setState(() {
+            _aiStatusHint =
+                "Ngiti pa! (${(bestSmile * 100).round()}% / 38% needed)";
+          });
         }
       }
     } catch (e) {
-      debugPrint("Frame error: $e");
+      debugPrint("AI smile analyze error: $e");
     } finally {
       _isProcessingFrame = false;
     }
   }
 
-  Future _processAndSaveVintageImage(img.Image image,
+  Future<void> _processAndSaveVintageImage(img.Image image,
       {required bool isAiAuto}) async {
+    // 1. I-apply muna ang Mirror flip bago ang date stamp para hindi bumaligtad ang text
+    if (_isMirrored) {
+      image = img.flipHorizontal(image);
+    }
+
     final String filterName =
         _filmPresets[_selectedFilterIdx]['name'] as String;
     image = applyCleanVintageFilter(
@@ -1518,6 +1543,7 @@ class _SmartVintageCameraTabState extends State<SmartVintageCameraTab> {
       prismGlow: _prismGlowOn,
       cinemaBars: _cinemaBarsOn,
     );
+
     if (_dateStampEnabled) {
       final stamp = DateFormat("'yy MM dd").format(DateTime.now());
       final int stampY = _cinemaBarsOn
@@ -1532,10 +1558,12 @@ class _SmartVintageCameraTabState extends State<SmartVintageCameraTab> {
         color: img.ColorRgb8(255, 140, 0),
       );
     }
+
     final Uint8List encodedJpg =
         Uint8List.fromList(img.encodeJpg(image, quality: 92));
     final String id = DateTime.now().millisecondsSinceEpoch.toString();
     String outPath = '';
+
     if (kIsWeb) {
       outPath = 'data:image/jpeg;base64,${base64Encode(encodedJpg)}';
     } else {
@@ -1544,6 +1572,7 @@ class _SmartVintageCameraTabState extends State<SmartVintageCameraTab> {
       await File(outPath).writeAsBytes(encodedJpg);
       await GallerySaver.saveImage(outPath, albumName: 'Pitik Ko');
     }
+
     widget.onShotCaptured(
       VintageShot(
         id: id,
@@ -1553,11 +1582,11 @@ class _SmartVintageCameraTabState extends State<SmartVintageCameraTab> {
         isAiAutoShot: isAiAuto,
       ),
     );
+
     if (mounted) {
       HapticFeedback.mediumImpact();
       setState(() {
         if (isAiAuto) {
-          _autoCapturedCount++;
           _aiStatusHint = "PITIK! ($_autoCapturedCount AI Shots Saved)";
         } else {
           _aiStatusHint = "Saved to Vault & Gallery!";
@@ -1732,6 +1761,11 @@ class _SmartVintageCameraTabState extends State<SmartVintageCameraTab> {
                     onTap: _cycleFlashMode,
                   ),
                 _topIconBtn(
+                  icon: Icons.flip_rounded,
+                  isActive: _isMirrored,
+                  onTap: () => setState(() => _isMirrored = !_isMirrored),
+                ),
+                _topIconBtn(
                   icon: _showGrid
                       ? Icons.grid_on_rounded
                       : Icons.grid_off_rounded,
@@ -1774,7 +1808,10 @@ class _SmartVintageCameraTabState extends State<SmartVintageCameraTab> {
                             child: Stack(
                               fit: StackFit.expand,
                               children: [
-                                CameraPreview(_controller!),
+                                Transform.flip(
+                                  flipX: _isMirrored,
+                                  child: CameraPreview(_controller!),
+                                ),
                                 IgnorePointer(
                                   child: Container(
                                     color: _getSafePreviewTint(
