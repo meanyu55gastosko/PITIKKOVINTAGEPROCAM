@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:ui' as ui;
+
 import 'package:http/http.dart' as http;
 import 'package:camera/camera.dart';
 import 'package:flutter/foundation.dart';
@@ -1232,19 +1232,6 @@ class _SmartVintageCameraTabState extends State<SmartVintageCameraTab> {
     }
   }
 
-  String _getFlashLabel() {
-    switch (_flashMode) {
-      case FlashMode.off:
-        return 'OFF';
-      case FlashMode.auto:
-        return 'AUTO';
-      case FlashMode.always:
-        return 'ON';
-      case FlashMode.torch:
-        return 'TORCH';
-    }
-  }
-
   Future<void> _initCamera(int index) async {
     setState(() => _cameraError = null);
 
@@ -1378,6 +1365,21 @@ class _SmartVintageCameraTabState extends State<SmartVintageCameraTab> {
         final videoFile = await _controller!.stopVideoRecording();
         if (!kIsWeb) {
           await GallerySaver.saveVideo(videoFile.path, albumName: 'Pitik Ko');
+
+          // ETO ANG MAGSE-SAVE NG VIDEO SA PRIVATE VAULT:
+          final dir = await getApplicationDocumentsDirectory();
+          final String vaultVideoPath =
+              '${dir.path}/pitik_vid_${DateTime.now().millisecondsSinceEpoch}.mp4';
+          await File(videoFile.path).copy(vaultVideoPath);
+          widget.onShotCaptured(
+            VintageShot(
+              id: DateTime.now().millisecondsSinceEpoch.toString(),
+              filePath: vaultVideoPath,
+              filterName: 'AI Director Video',
+              capturedAt: DateTime.now(),
+              isAiAutoShot: true,
+            ),
+          );
         }
         if (!mounted) return;
         setState(() {
@@ -1629,12 +1631,12 @@ class _SmartVintageCameraTabState extends State<SmartVintageCameraTab> {
 
   @override
   void dispose() {
+    _aiFallbackTimer?.cancel();
     _controller?.dispose();
     _faceDetector.close();
     super.dispose();
   }
 
-  @override
   @override
   Widget build(BuildContext context) {
     if (_cameraError != null) {
@@ -1674,9 +1676,6 @@ class _SmartVintageCameraTabState extends State<SmartVintageCameraTab> {
         child: CircularProgressIndicator(color: Color(0xFFFFD700)),
       );
     }
-
-    final List<double> activeMatrix =
-        (_filmPresets[_selectedFilterIdx]['matrix'] as List).cast<double>();
 
     return SafeArea(
       child: Column(
@@ -1765,16 +1764,26 @@ class _SmartVintageCameraTabState extends State<SmartVintageCameraTab> {
                     child: Stack(
                       fit: StackFit.expand,
                       children: [
-                        ColorFiltered(
-                          colorFilter: ColorFilter.matrix(activeMatrix),
-                          child: Container(
-                            color: Colors.black,
-                            alignment: Alignment.center,
-                            child: AspectRatio(
-                              aspectRatio: kIsWeb
-                                  ? _controller!.value.aspectRatio
-                                  : (1 / _controller!.value.aspectRatio),
-                              child: CameraPreview(_controller!),
+                        Container(
+                          color: Colors.black,
+                          alignment: Alignment.center,
+                          child: AspectRatio(
+                            aspectRatio: kIsWeb
+                                ? _controller!.value.aspectRatio
+                                : (1 / _controller!.value.aspectRatio),
+                            child: Stack(
+                              fit: StackFit.expand,
+                              children: [
+                                CameraPreview(_controller!),
+                                IgnorePointer(
+                                  child: Container(
+                                    color: _getSafePreviewTint(
+                                      _filmPresets[_selectedFilterIdx]['name']
+                                          as String,
+                                    ),
+                                  ),
+                                ),
+                              ],
                             ),
                           ),
                         ),
@@ -2144,6 +2153,29 @@ class _SmartVintageCameraTabState extends State<SmartVintageCameraTab> {
   }
 }
 
+Color _getSafePreviewTint(String filterName) {
+  switch (filterName) {
+    case 'Soft Korean Glow':
+      return const Color(0xFFFFE4E1).withValues(alpha: 0.12);
+    case 'Golden Hour':
+      return const Color(0xFFFFA500).withValues(alpha: 0.16);
+    case 'Teal & Orange':
+      return const Color(0xFF008080).withValues(alpha: 0.12);
+    case 'Matte Moody':
+      return const Color(0xFF2C3E50).withValues(alpha: 0.18);
+    case 'Kodak Gold 400':
+      return const Color(0xFFFFD700).withValues(alpha: 0.14);
+    case 'Fuji Superia':
+      return const Color(0xFF2E8B57).withValues(alpha: 0.12);
+    case '90s Warm Sepia':
+      return const Color(0xFF8B4513).withValues(alpha: 0.22);
+    case 'Noir B&W 1960':
+      return const Color(0xFF111111).withValues(alpha: 0.25);
+    default:
+      return Colors.transparent;
+  }
+}
+
 class _RuleOfThirdsPainter extends CustomPainter {
   @override
   void paint(Canvas canvas, Size size) {
@@ -2180,6 +2212,28 @@ class VaultGalleryTab extends StatelessWidget {
   });
 
   Widget _buildShotImage(String path, {BoxFit fit = BoxFit.cover}) {
+    if (path.toLowerCase().endsWith('.mp4')) {
+      return Container(
+        color: const Color(0xFF181818),
+        alignment: Alignment.center,
+        child: const Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.play_circle_fill_rounded,
+                color: Color(0xFFFFD700), size: 48),
+            SizedBox(height: 6),
+            Text(
+              'AI CAM VIDEO',
+              style: TextStyle(
+                color: Colors.white70,
+                fontSize: 11,
+                fontWeight: FontWeight.bold,
+              ),
+            ),
+          ],
+        ),
+      );
+    }
     if (kIsWeb && path.startsWith('data:')) {
       final base64Str = path.split(',').last;
       return Image.memory(base64Decode(base64Str), fit: fit);
