@@ -1,0 +1,238 @@
+name: Build Signed Android APK (Pitik Ko)
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_number:
+        description: 'Build Number (e.g. 1, 2, 3)'
+        required: true
+        default: '1'
+
+jobs:
+  build-apk:
+    name: Pitik Ko Pro APK Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Latest Stable Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: Recreate Clean Android + Set Name + Permissions + Icon
+        run: |
+          echo "=== KEEP FRESH ANDROID FROM LATEST FLUTTER ==="
+          rm -rf android
+          flutter create --platforms=android --org com.rasmobilelabs .
+
+          echo "=== SET BUILT-IN KOTLIN FALSE FOR OLDER PLUGINS ==="
+          sed -i '/android.builtInKotlin/d' android/gradle.properties
+          echo "android.builtInKotlin=false" >> android/gradle.properties
+
+          echo "=== SET APP NAME TO Pitik Ko ==="
+          sed -i 's/android:label="[^"]*"/android:label="Pitik Ko"/' android/app/src/main/AndroidManifest.xml
+
+          echo "=== INJECT CAMERA, AUDIO, GALLERY & INTERNET PERMISSIONS ==="
+          cat > perms_block.txt <<'EOF'
+              <uses-permission android:name="android.permission.CAMERA" />
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+              <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
+              <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+              <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
+              <uses-feature android:name="android.hardware.camera" android:required="true" />
+              <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+              <uses-permission android:name="com.android.vending.BILLING" />
+          EOF
+
+          awk 'NR==FNR{a=a $0 "\n";next} /<application/{print a} 1' perms_block.txt android/app/src/main/AndroidManifest.xml > temp_manifest.xml
+          mv temp_manifest.xml android/app/src/main/AndroidManifest.xml
+          rm perms_block.txt
+
+          echo "=== GENERATE APP ICON ==="
+          cat > flutter_launcher_icons.yaml <<'EOF'
+          flutter_launcher_icons:
+            android: true
+            ios: false
+            image_path: "assets/icon.png"
+            adaptive_icon_background: "#121212"
+            adaptive_icon_foreground: "assets/icon.png"
+            min_sdk_android: 24
+          EOF
+          flutter pub add flutter_launcher_icons --dev || true
+          flutter pub get
+          dart run flutter_launcher_icons || true
+
+      - name: Inject Keystore and Signing Config
+        env:
+          BASE64_KEYSTORE: ${{ secrets.BASE64_KEYSTORE }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          GENERATED_NAMESPACE=$(grep -oP 'namespace\s*=\s*"\K[^"]+' android/app/build.gradle.kts)
+          echo "Detected Namespace: $GENERATED_NAMESPACE"
+
+          if [ -n "$BASE64_KEYSTORE" ]; then
+            printf "%s" "$BASE64_KEYSTORE" | tr -d '\r\n ' | base64 -d > android/app/upload-keystore.jks
+            ls -lh android/app/upload-keystore.jks
+            keytool -list -keystore android/app/upload-keystore.jks -storepass "$STORE_PASSWORD" -alias "$KEY_ALIAS"
+
+            cat > android/key.properties <<EOF
+          storePassword=$STORE_PASSWORD
+          keyPassword=$KEY_PASSWORD
+          keyAlias=$KEY_ALIAS
+          storeFile=upload-keystore.jks
+          EOF
+          fi
+
+          cat > android/build.gradle.kts <<'EOF'
+          allprojects {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+
+          val newBuildDir: Directory = rootProject.layout.buildDirectory.dir("../../build").get()
+          rootProject.layout.buildDirectory.value(newBuildDir)
+
+          subprojects {
+              val newSubprojectBuildDir: Directory = newBuildDir.dir(project.name)
+              project.layout.buildDirectory.value(newSubprojectBuildDir)
+
+              afterEvaluate {
+                  if (project.hasProperty("android")) {
+                      extensions.findByName("android")?.let { ext ->
+                          try {
+                              val setCompileSdkVersion = ext.javaClass.getMethod("setCompileSdkVersion", Int::class.javaPrimitiveType)
+                              setCompileSdkVersion.invoke(ext, 36)
+                          } catch (_: Exception) {
+                              try {
+                                  val compileSdkProp = ext.javaClass.getMethod("setCompileSdk", Int::class.java)
+                                  compileSdkProp.invoke(ext, 36)
+                              } catch (_: Exception) {}
+                          }
+                      }
+                  }
+              }
+          }
+
+          subprojects {
+              project.evaluationDependsOn(":app")
+          }
+
+          tasks.register<Delete>("clean") {
+              delete(rootProject.layout.buildDirectory)
+          }
+          EOF
+
+          cat > android/app/build.gradle.kts <<EOF
+          import java.util.Properties
+          import java.io.FileInputStream
+          import com.android.build.api.dsl.ApplicationExtension
+          import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+
+          plugins {
+              id("com.android.application")
+              id("kotlin-android")
+              id("dev.flutter.flutter-gradle-plugin")
+          }
+
+          val keystoreProperties = Properties()
+          val keystorePropertiesFile = rootProject.file("key.properties")
+          if (keystorePropertiesFile.exists()) {
+              keystoreProperties.load(FileInputStream(keystorePropertiesFile))
+          }
+
+          configure<ApplicationExtension> {
+              namespace = "$GENERATED_NAMESPACE"
+              compileSdk = 36
+              ndkVersion = flutter.ndkVersion
+
+              lint {
+                  checkReleaseBuilds = false
+                  abortOnError = false
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_11
+                  targetCompatibility = JavaVersion.VERSION_11
+              }
+
+              defaultConfig {
+                  applicationId = "com.rasmobilelabs.pitikko"
+                  minSdk = 24
+                  targetSdk = 36
+                  versionCode = flutter.versionCode
+                  versionName = flutter.versionName
+              }
+
+              signingConfigs {
+                  create("release") {
+                      if (keystorePropertiesFile.exists()) {
+                          keyAlias = keystoreProperties.getProperty("keyAlias")
+                          keyPassword = keystoreProperties.getProperty("keyPassword")
+                          storeFile = keystoreProperties.getProperty("storeFile")?.let { file(it) }
+                          storePassword = keystoreProperties.getProperty("storePassword")
+                      }
+                  }
+              }
+
+              buildTypes {
+                  getByName("release") {
+                      signingConfig = if (keystorePropertiesFile.exists()) {
+                          signingConfigs.getByName("release")
+                      } else {
+                          signingConfigs.getByName("debug")
+                      }
+                      isMinifyEnabled = false
+                      isShrinkResources = false
+                  }
+              }
+          }
+
+          kotlin {
+              compilerOptions {
+                  jvmTarget.set(JvmTarget.JVM_11)
+              }
+          }
+
+          flutter {
+              source = "../.."
+          }
+          EOF
+
+      - name: Build Release APK
+        run: |
+          flutter build apk --release --obfuscate --split-debug-info=./symbols --no-tree-shake-icons --build-number=${{ github.event.inputs.build_number }}
+          mv build/app/outputs/flutter-apk/app-release.apk build/app/outputs/flutter-apk/PitikKo-v${{ github.event.inputs.build_number }}.apk
+
+      - name: Package Debug Symbols
+        run: |
+          zip -r symbols-apk-build-${{ github.event.inputs.build_number }}.zip symbols/
+
+      - name: Upload APK and Debug Symbols to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: apk-v-build-${{ github.event.inputs.build_number }}
+          name: Pitik Ko APK Release (Build ${{ github.event.inputs.build_number }})
+          prerelease: true
+          files: |
+            build/app/outputs/flutter-apk/PitikKo-v${{ github.event.inputs.build_number }}.apk
+            symbols-apk-build-${{ github.event.inputs.build_number }}.zip
