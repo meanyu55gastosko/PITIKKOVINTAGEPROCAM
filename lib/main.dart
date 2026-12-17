@@ -32,7 +32,11 @@ Future<void> main() async {
     DeviceOrientation.portraitUp,
   ]);
 
-  cameras = await availableCameras();
+  try {
+    cameras = await availableCameras();
+  } catch (_) {
+    cameras = [];
+  }
 
   runApp(const PitikKoApp());
 }
@@ -840,6 +844,8 @@ class _SmartVintageCameraTabState extends State<SmartVintageCameraTab> {
   Offset? _focusPoint;
 
   bool _dateStampEnabled = true;
+  Timer? _aiFallbackTimer;
+  bool _isTakingAutoSnap = false;
   DateTime _lastAutoCapture =
       DateTime.now().subtract(const Duration(seconds: 5));
   int _autoCapturedCount = 0;
@@ -1249,31 +1255,47 @@ class _SmartVintageCameraTabState extends State<SmartVintageCameraTab> {
       }
       if (activeCameras.isEmpty) {
         if (mounted) {
-          setState(() => _cameraError = "Walang nakitang camera sa device.");
+          setState(
+              () => _cameraError = "Walang nakitang webcam/camera sa device.");
         }
         return;
       }
 
       final prev = _controller;
+      await prev?.dispose();
+
       final next = CameraController(
         activeCameras[index % activeCameras.length],
         ResolutionPreset.high,
         enableAudio: true,
-        imageFormatGroup: Platform.isAndroid
-            ? ImageFormatGroup.nv21
-            : ImageFormatGroup.bgra8888,
+        imageFormatGroup: kIsWeb
+            ? null
+            : (Platform.isAndroid
+                ? ImageFormatGroup.yuv420
+                : ImageFormatGroup.bgra8888),
       );
-      await prev?.dispose();
+
       await next.initialize();
-      await next.setFlashMode(FlashMode.off);
-      final double minZ = await next.getMinZoomLevel();
-      final double maxZ = await next.getMaxZoomLevel();
+
+      // Safe defaults para sa PC Webcam (walang flash/zoom/exposure sa Web)
+      double minZ = 1.0;
+      double maxZ = 1.0;
       double minExp = -2.0;
       double maxExp = 2.0;
-      try {
-        minExp = await next.getMinExposureOffset();
-        maxExp = await next.getMaxExposureOffset();
-      } catch (_) {}
+
+      if (!kIsWeb) {
+        try {
+          await next.setFlashMode(FlashMode.off);
+        } catch (_) {}
+        try {
+          minZ = await next.getMinZoomLevel();
+          maxZ = await next.getMaxZoomLevel();
+        } catch (_) {}
+        try {
+          minExp = await next.getMinExposureOffset();
+          maxExp = await next.getMaxExposureOffset();
+        } catch (_) {}
+      }
 
       if (!mounted) return;
       setState(() {
@@ -1292,7 +1314,7 @@ class _SmartVintageCameraTabState extends State<SmartVintageCameraTab> {
       if (mounted) {
         setState(() {
           _cameraError =
-              "Kailangan ng Camera & Mic permission para gumana ang viewfinder.\n($e)";
+              "Hindi mabuksan ang webcam. I-allow ang Camera sa browser settings.\n($e)";
         });
       }
     }
@@ -1326,8 +1348,9 @@ class _SmartVintageCameraTabState extends State<SmartVintageCameraTab> {
     try {
       HapticFeedback.lightImpact();
       final XFile raw = await _controller!.takePicture();
-      final bytes = await File(raw.path).readAsBytes();
+      final bytes = await raw.readAsBytes(); // Gumagana sa Web at Mobile!
       img.Image? decoded = img.decodeImage(bytes);
+
       if (decoded == null) return;
       await _processAndSaveVintageImage(decoded, isAiAuto: false);
     } catch (e) {
@@ -1335,29 +1358,104 @@ class _SmartVintageCameraTabState extends State<SmartVintageCameraTab> {
     }
   }
 
-  Future _toggleSmartVideoSession() async {
+  Future<void> _toggleSmartVideoSession() async {
     if (_controller == null || !_controller!.value.isInitialized) return;
+
     if (_isRecording) {
-      await _controller!.stopImageStream();
-      final videoFile = await _controller!.stopVideoRecording();
-      await GallerySaver.saveVideo(videoFile.path, albumName: 'Pitik Ko');
-      if (!mounted) return;
+      _aiFallbackTimer?.cancel();
       setState(() {
         _isRecording = false;
-        _aiStatusHint = "Saved Video + $_autoCapturedCount AI Shots!";
+        _aiStatusHint = "Saving AI Session...";
       });
+
+      try {
+        if (!kIsWeb && _controller!.value.isStreamingImages) {
+          await _controller!.stopImageStream();
+        }
+      } catch (_) {}
+
+      try {
+        final videoFile = await _controller!.stopVideoRecording();
+        if (!kIsWeb) {
+          await GallerySaver.saveVideo(videoFile.path, albumName: 'Pitik Ko');
+        }
+        if (!mounted) return;
+        setState(() {
+          _aiStatusHint = "Saved Video + $_autoCapturedCount AI Shots!";
+        });
+      } catch (e) {
+        debugPrint("Stop video error: $e");
+        if (!mounted) return;
+        setState(() {
+          _aiStatusHint = "AI Cam Stopped ($_autoCapturedCount AI Shots)";
+        });
+      }
     } else {
-      await _controller!.startVideoRecording();
+      bool videoStarted = false;
+      try {
+        await _controller!.startVideoRecording();
+        videoStarted = true;
+      } catch (e) {
+        debugPrint("Video record fallback (photo-only AI mode): $e");
+      }
+
       setState(() {
         _isRecording = true;
         _autoCapturedCount = 0;
-        _aiStatusHint = "AI Director Active • Hanap ng Ngiti...";
+        _aiStatusHint = videoStarted
+            ? "REC • AI Director Active (Ngiti na!)"
+            : "AI Auto-Capture Active (Every 4s)";
       });
-      _controller!.startImageStream((CameraImage image) {
-        if (!_isProcessingFrame) {
-          _analyzeFrameForProAngle(image);
+
+      bool streamStarted = false;
+      if (!kIsWeb) {
+        try {
+          await _controller!.startImageStream((CameraImage image) {
+            if (!_isProcessingFrame && _isRecording) {
+              _analyzeFrameForProAngle(image);
+            }
+          });
+          streamStarted = true;
+        } catch (e) {
+          debugPrint("ImageStream unsupported while recording: $e");
         }
-      });
+      }
+
+      // Fallback Auto-Shot Timer: Kung naka-PC/Web o hindi supported ang sabay na video + stream
+      if (kIsWeb || !streamStarted) {
+        _aiFallbackTimer?.cancel();
+        _aiFallbackTimer =
+            Timer.periodic(const Duration(seconds: 4), (timer) async {
+          if (!_isRecording || !mounted) {
+            timer.cancel();
+            return;
+          }
+          await _captureSafeAiSnapshot();
+        });
+      }
+    }
+  }
+
+  Future<void> _captureSafeAiSnapshot() async {
+    if (_isTakingAutoSnap ||
+        _controller == null ||
+        !_controller!.value.isInitialized) {
+      return;
+    }
+    _isTakingAutoSnap = true;
+    try {
+      if (kIsWeb || !_controller!.value.isRecordingVideo) {
+        final XFile raw = await _controller!.takePicture();
+        final bytes = await raw.readAsBytes();
+        final img.Image? decoded = img.decodeImage(bytes);
+        if (decoded != null) {
+          await _processAndSaveVintageImage(decoded, isAiAuto: true);
+        }
+      }
+    } catch (e) {
+      debugPrint("Safe AI snapshot error: $e");
+    } finally {
+      _isTakingAutoSnap = false;
     }
   }
 
@@ -1474,10 +1572,13 @@ class _SmartVintageCameraTabState extends State<SmartVintageCameraTab> {
     if (rotation == null) return null;
     final format = InputImageFormatValue.fromRawValue(image.format.raw);
     if (format == null ||
-        (Platform.isAndroid && format != InputImageFormat.nv21) ||
+        (Platform.isAndroid &&
+            format != InputImageFormat.nv21 &&
+            format != InputImageFormat.yuv420) ||
         (Platform.isIOS && format != InputImageFormat.bgra8888)) {
       return null;
     }
+
     if (image.planes.isEmpty) return null;
     final plane = image.planes.first;
     return InputImage.fromBytes(
@@ -1534,6 +1635,7 @@ class _SmartVintageCameraTabState extends State<SmartVintageCameraTab> {
   }
 
   @override
+  @override
   Widget build(BuildContext context) {
     if (_cameraError != null) {
       return Center(
@@ -1566,465 +1668,478 @@ class _SmartVintageCameraTabState extends State<SmartVintageCameraTab> {
         ),
       );
     }
+
     if (_controller == null || !_controller!.value.isInitialized) {
       return const Center(
         child: CircularProgressIndicator(color: Color(0xFFFFD700)),
       );
     }
+
     final List<double> activeMatrix =
         (_filmPresets[_selectedFilterIdx]['matrix'] as List).cast<double>();
 
-    return Stack(
-      fit: StackFit.expand,
-      children: [
-        LayoutBuilder(
-          builder: (context, constraints) {
-            return GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onTapUp: (details) => _handleTapToFocus(details, constraints),
-              onScaleStart: (_) => _baseZoom = _currentZoom,
-              onScaleUpdate: _handleScaleUpdate,
-              child: Stack(
-                fit: StackFit.expand,
-                children: [
-                  ColorFiltered(
-                    colorFilter: ColorFilter.matrix(activeMatrix),
-                    child: CameraPreview(_controller!),
-                  ),
-                  if (_portraitBokehOn)
-                    IgnorePointer(
-                      child: Container(
-                        decoration: BoxDecoration(
-                          gradient: RadialGradient(
-                            center: Alignment.center,
-                            radius: 0.72,
-                            colors: [
-                              Colors.transparent,
-                              Colors.black.withValues(alpha: 0.35),
-                            ],
-                            stops: const [0.55, 1.0],
-                          ),
-                        ),
-                      ),
-                    ),
-                  if (_prismGlowOn)
-                    IgnorePointer(
-                      child: Container(
-                        decoration: BoxDecoration(
-                          gradient: LinearGradient(
-                            begin: Alignment.topLeft,
-                            end: Alignment.bottomRight,
-                            colors: [
-                              Colors.amber.withValues(alpha: 0.22),
-                              Colors.pinkAccent.withValues(alpha: 0.12),
-                              Colors.transparent,
-                            ],
-                            stops: const [0.0, 0.35, 0.85],
-                          ),
-                        ),
-                      ),
-                    ),
-                  if (_cinemaBarsOn) ...[
-                    Positioned(
-                      top: 0,
-                      left: 0,
-                      right: 0,
-                      height: 44,
-                      child:
-                          IgnorePointer(child: Container(color: Colors.black)),
-                    ),
-                    Positioned(
-                      bottom: 0,
-                      left: 0,
-                      right: 0,
-                      height: 44,
-                      child:
-                          IgnorePointer(child: Container(color: Colors.black)),
-                    ),
-                  ],
-                  if (_focusPoint != null)
-                    Positioned(
-                      left: _focusPoint!.dx - 32,
-                      top: _focusPoint!.dy - 32,
-                      child: Container(
-                        width: 64,
-                        height: 64,
-                        decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          border: Border.all(
-                              color: const Color(0xFFFFD700), width: 2),
-                        ),
-                      ),
-                    ),
-                  if (_currentZoom > _minZoom + 0.05)
-                    Positioned(
-                      top: MediaQuery.of(context).padding.top + 64,
-                      right: 16,
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 10, vertical: 4),
-                        decoration: BoxDecoration(
-                          color: Colors.black87,
-                          borderRadius: BorderRadius.circular(14),
-                          border: Border.all(
-                              color: const Color(0xFFFFD700), width: 1),
-                        ),
-                        child: Text(
-                          '${_currentZoom.toStringAsFixed(1)}x',
-                          style: const TextStyle(
-                            color: Color(0xFFFFD700),
-                            fontSize: 11,
-                            fontWeight: FontWeight.bold,
-                          ),
-                        ),
-                      ),
-                    ),
-                ],
-              ),
-            );
-          },
-        ),
-        if (_showGrid)
-          IgnorePointer(
-            child: CustomPaint(painter: _RuleOfThirdsPainter()),
-          ),
-// Big Self-Timer Countdown Number sa Gitna
-        if (_countdownRemaining > 0)
-          Center(
-            child: Container(
-              width: 110,
-              height: 110,
-              decoration: BoxDecoration(
-                color: Colors.black.withValues(alpha: 0.65),
-                shape: BoxShape.circle,
-                border: Border.all(color: const Color(0xFFFFD700), width: 3),
-              ),
-              alignment: Alignment.center,
-              child: Text(
-                '$_countdownRemaining',
-                style: const TextStyle(
-                  color: Color(0xFFFFD700),
-                  fontSize: 54,
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
-            ),
-          ),
-// Vertical Exposure Brightness Slider sa Kanang Gilid
-        Positioned(
-          right: 8,
-          top: MediaQuery.of(context).size.height * 0.24,
-          bottom: MediaQuery.of(context).size.height * 0.34,
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              const Icon(Icons.wb_sunny_rounded,
-                  color: Color(0xFFFFD700), size: 16),
-              Expanded(
-                child: RotatedBox(
-                  quarterTurns: 3,
-                  child: Slider(
-                    value: _exposureOffset.clamp(_minExposure, _maxExposure),
-                    min: _minExposure,
-                    max: _maxExposure,
-                    activeColor: const Color(0xFFFFD700),
-                    inactiveColor: Colors.white24,
-                    onChanged: (val) async {
-                      setState(() => _exposureOffset = val);
-                      try {
-                        await _controller?.setExposureOffset(val);
-                      } catch (_) {}
-                    },
-                  ),
-                ),
-              ),
-              Text(
-                '${_exposureOffset >= 0 ? "+" : ""}${_exposureOffset.toStringAsFixed(1)}',
-                style: const TextStyle(
-                  color: Colors.white70,
-                  fontSize: 10,
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
-            ],
-          ),
-        ),
-        Positioned(
-          top: MediaQuery.of(context).padding.top + 10,
-          left: 16,
-          right: 16,
-          child: Row(
-            children: [
-              Expanded(
-                child: Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF1E1E1E).withValues(alpha: 0.88),
-                    borderRadius: BorderRadius.circular(16),
-                    border: Border.all(
-                        color: const Color(0xFFFFD700).withValues(alpha: 0.4)),
-                  ),
-                  child: Text(
-                    _aiStatusHint,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      color: Color(0xFFFFD700),
-                      fontWeight: FontWeight.bold,
-                      fontSize: 12.5,
-                    ),
-                  ),
-                ),
-              ),
-              const SizedBox(width: 8),
-              IconButton(
-                onPressed: () => setState(() => _showGrid = !_showGrid),
-                style: IconButton.styleFrom(backgroundColor: Colors.black54),
-                icon: Icon(
-                  _showGrid ? Icons.grid_on_rounded : Icons.grid_off_rounded,
-                  color: _showGrid ? const Color(0xFFFFD700) : Colors.white54,
-                  size: 20,
-                ),
-              ),
-              IconButton(
-                onPressed: () =>
-                    setState(() => _dateStampEnabled = !_dateStampEnabled),
-                style: IconButton.styleFrom(backgroundColor: Colors.black54),
-                icon: Icon(
-                  Icons.date_range_rounded,
-                  color: _dateStampEnabled
-                      ? const Color(0xFFFFD700)
-                      : Colors.white54,
-                  size: 20,
-                ),
-              ),
-            ],
-          ),
-        ),
-        Positioned(
-          bottom: 18,
-          left: 0,
-          right: 0,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              SizedBox(
-                height: 36,
-                child: ListView.builder(
-                  scrollDirection: Axis.horizontal,
-                  padding: const EdgeInsets.symmetric(horizontal: 16),
-                  itemCount: _filmPresets.length,
-                  itemBuilder: (context, i) {
-                    final selected = i == _selectedFilterIdx;
-                    return GestureDetector(
-                      onTap: () {
-                        setState(() {
-                          _selectedFilterIdx = i;
-                          _aiStatusHint = "${_filmPresets[i]['name']} • Ready";
-                        });
-                      },
-                      child: Container(
-                        margin: const EdgeInsets.only(right: 8),
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 14, vertical: 6),
-                        decoration: BoxDecoration(
-                          color: selected
-                              ? const Color(0xFFFFD700)
-                              : Colors.black.withValues(alpha: 0.7),
-                          borderRadius: BorderRadius.circular(20),
-                          border: Border.all(
-                            color: selected
-                                ? const Color(0xFFFFD700)
-                                : Colors.white24,
-                          ),
-                        ),
-                        child: Text(
-                          _filmPresets[i]['name'],
-                          style: TextStyle(
-                            color: selected ? Colors.black : Colors.white,
-                            fontSize: 11.5,
-                            fontWeight: FontWeight.bold,
-                          ),
-                        ),
-                      ),
-                    );
-                  },
-                ),
-              ),
-              const SizedBox(height: 10),
-              SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                child: Row(
-                  children: [
-                    _buildCamFxChip(
-                      label: _timerSeconds == 0
-                          ? 'Timer Off'
-                          : '${_timerSeconds}s',
-                      icon: Icons.timer_outlined,
-                      active: _timerSeconds > 0,
-                      onTap: () {
-                        setState(() {
-                          _timerSeconds = _timerSeconds == 0
-                              ? 3
-                              : (_timerSeconds == 3 ? 10 : 0);
-                        });
-                      },
-                    ),
-                    const SizedBox(width: 8),
-                    _buildCamFxChip(
-                      label: 'Bokeh Blur',
-                      icon: Icons.blur_on_rounded,
-                      active: _portraitBokehOn,
-                      onTap: () =>
-                          setState(() => _portraitBokehOn = !_portraitBokehOn),
-                    ),
-                    const SizedBox(width: 8),
-                    _buildCamFxChip(
-                      label: 'Beauty Skin',
-                      icon: Icons.face_retouching_natural,
-                      active: _beautySmoothOn,
-                      onTap: () =>
-                          setState(() => _beautySmoothOn = !_beautySmoothOn),
-                    ),
-                    const SizedBox(width: 8),
-                    _buildCamFxChip(
-                      label: 'Prism Glow',
-                      icon: Icons.flare_rounded,
-                      active: _prismGlowOn,
-                      onTap: () => setState(() => _prismGlowOn = !_prismGlowOn),
-                    ),
-                    const SizedBox(width: 8),
-                    _buildCamFxChip(
-                      label: 'Cinema 2.39',
-                      icon: Icons.movie_filter_outlined,
-                      active: _cinemaBarsOn,
-                      onTap: () =>
-                          setState(() => _cinemaBarsOn = !_cinemaBarsOn),
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 10),
-              Padding(
-                padding: const EdgeInsets.only(bottom: 12),
-                child: GestureDetector(
-                  onTap: _cycleFlashMode,
+    return SafeArea(
+      child: Column(
+        children: [
+          // ===================================================================
+          // 1. TOP BAR (Status Pill + Flash, Grid, at Date Stamp)
+          // ===================================================================
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+            child: Row(
+              children: [
+                Expanded(
                   child: Container(
                     padding:
-                        const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+                        const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
                     decoration: BoxDecoration(
-                      color: _flashMode != FlashMode.off
-                          ? const Color(0xFFFFD700).withValues(alpha: 0.2)
-                          : const Color(0xFF1E1E1E),
+                      color: const Color(0xFF1A1A1A),
                       borderRadius: BorderRadius.circular(20),
                       border: Border.all(
-                        color: _flashMode != FlashMode.off
-                            ? const Color(0xFFFFD700)
-                            : Colors.white24,
+                        color: _isRecording
+                            ? Colors.redAccent
+                            : const Color(0xFFFFD700).withValues(alpha: 0.35),
                       ),
                     ),
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        Icon(
-                          _getFlashIcon(),
-                          color: _flashMode != FlashMode.off
-                              ? const Color(0xFFFFD700)
-                              : Colors.white70,
-                          size: 16,
-                        ),
-                        const SizedBox(width: 6),
-                        Text(
-                          'FLASH: ${_getFlashLabel()}',
-                          style: TextStyle(
-                            color: _flashMode != FlashMode.off
-                                ? const Color(0xFFFFD700)
-                                : Colors.white70,
-                            fontSize: 11,
-                            fontWeight: FontWeight.bold,
-                            letterSpacing: 0.5,
+                        if (_isRecording)
+                          const Padding(
+                            padding: EdgeInsets.only(right: 6),
+                            child: Icon(Icons.fiber_manual_record,
+                                color: Colors.redAccent, size: 12),
+                          ),
+                        Flexible(
+                          child: Text(
+                            _aiStatusHint,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: Color(0xFFFFD700),
+                              fontWeight: FontWeight.bold,
+                              fontSize: 12,
+                            ),
                           ),
                         ),
                       ],
                     ),
                   ),
                 ),
-              ),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                children: [
-                  IconButton(
-                    onPressed: _isRecording ? null : _flipCamera,
-                    style: IconButton.styleFrom(
-                      backgroundColor: const Color(0xFF1E1E1E),
-                      padding: const EdgeInsets.all(14),
-                    ),
-                    icon: const Icon(Icons.flip_camera_ios_rounded,
-                        color: Colors.white, size: 26),
+                const SizedBox(width: 6),
+                if (!kIsWeb)
+                  _topIconBtn(
+                    icon: _getFlashIcon(),
+                    isActive: _flashMode != FlashMode.off,
+                    onTap: _cycleFlashMode,
                   ),
-                  GestureDetector(
-                    onTap: _takeManualVintagePhoto,
-                    child: Container(
-                      width: 74,
-                      height: 74,
-                      decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        border: Border.all(
-                            color: const Color(0xFFFFD700), width: 4),
-                        color: Colors.white,
-                      ),
-                      child: const Icon(Icons.camera_alt_rounded,
-                          color: Colors.black, size: 32),
-                    ),
-                  ),
-                  GestureDetector(
-                    onTap: _toggleSmartVideoSession,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 14, vertical: 12),
-                      decoration: BoxDecoration(
-                        color: _isRecording
-                            ? Colors.redAccent
-                            : const Color(0xFF1E1E1E),
-                        borderRadius: BorderRadius.circular(24),
-                        border: Border.all(
-                          color: _isRecording
-                              ? Colors.white
-                              : const Color(0xFFFFD700),
+                _topIconBtn(
+                  icon: _showGrid
+                      ? Icons.grid_on_rounded
+                      : Icons.grid_off_rounded,
+                  isActive: _showGrid,
+                  onTap: () => setState(() => _showGrid = !_showGrid),
+                ),
+                _topIconBtn(
+                  icon: Icons.date_range_rounded,
+                  isActive: _dateStampEnabled,
+                  onTap: () =>
+                      setState(() => _dateStampEnabled = !_dateStampEnabled),
+                ),
+              ],
+            ),
+          ),
+
+          // ===================================================================
+          // 2. CLEAN CAMERA VIEWFINDER (Walang nakaharang na buttons sa mukha)
+          // ===================================================================
+          Expanded(
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                return GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTapUp: (details) => _handleTapToFocus(details, constraints),
+                  onScaleStart: (_) => _baseZoom = _currentZoom,
+                  onScaleUpdate: _handleScaleUpdate,
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(18),
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        ColorFiltered(
+                          colorFilter: ColorFilter.matrix(activeMatrix),
+                          child: Container(
+                            color: Colors.black,
+                            alignment: Alignment.center,
+                            child: AspectRatio(
+                              aspectRatio: kIsWeb
+                                  ? _controller!.value.aspectRatio
+                                  : (1 / _controller!.value.aspectRatio),
+                              child: CameraPreview(_controller!),
+                            ),
+                          ),
                         ),
+                        if (_portraitBokehOn)
+                          IgnorePointer(
+                            child: Container(
+                              decoration: BoxDecoration(
+                                gradient: RadialGradient(
+                                  center: Alignment.center,
+                                  radius: 0.72,
+                                  colors: [
+                                    Colors.transparent,
+                                    Colors.black.withValues(alpha: 0.35),
+                                  ],
+                                  stops: const [0.55, 1.0],
+                                ),
+                              ),
+                            ),
+                          ),
+                        if (_prismGlowOn)
+                          IgnorePointer(
+                            child: Container(
+                              decoration: BoxDecoration(
+                                gradient: LinearGradient(
+                                  begin: Alignment.topLeft,
+                                  end: Alignment.bottomRight,
+                                  colors: [
+                                    Colors.amber.withValues(alpha: 0.22),
+                                    Colors.pinkAccent.withValues(alpha: 0.12),
+                                    Colors.transparent,
+                                  ],
+                                  stops: const [0.0, 0.35, 0.85],
+                                ),
+                              ),
+                            ),
+                          ),
+                        if (_cinemaBarsOn) ...[
+                          Positioned(
+                            top: 0,
+                            left: 0,
+                            right: 0,
+                            height: 36,
+                            child: IgnorePointer(
+                                child: Container(color: Colors.black)),
+                          ),
+                          Positioned(
+                            bottom: 0,
+                            left: 0,
+                            right: 0,
+                            height: 36,
+                            child: IgnorePointer(
+                                child: Container(color: Colors.black)),
+                          ),
+                        ],
+                        if (_showGrid)
+                          IgnorePointer(
+                            child: CustomPaint(painter: _RuleOfThirdsPainter()),
+                          ),
+                        if (_focusPoint != null)
+                          Positioned(
+                            left: _focusPoint!.dx - 32,
+                            top: _focusPoint!.dy - 32,
+                            child: Container(
+                              width: 64,
+                              height: 64,
+                              decoration: BoxDecoration(
+                                shape: BoxShape.circle,
+                                border: Border.all(
+                                    color: const Color(0xFFFFD700), width: 2),
+                              ),
+                            ),
+                          ),
+                        if (_currentZoom > _minZoom + 0.05)
+                          Positioned(
+                            top: 12,
+                            left: 12,
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 10, vertical: 4),
+                              decoration: BoxDecoration(
+                                color: Colors.black87,
+                                borderRadius: BorderRadius.circular(14),
+                                border: Border.all(
+                                    color: const Color(0xFFFFD700), width: 1),
+                              ),
+                              child: Text(
+                                '${_currentZoom.toStringAsFixed(1)}x',
+                                style: const TextStyle(
+                                  color: Color(0xFFFFD700),
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                            ),
+                          ),
+                        if (!kIsWeb)
+                          Positioned(
+                            right: 8,
+                            top: 32,
+                            bottom: 32,
+                            child: Column(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: [
+                                const Icon(Icons.wb_sunny_rounded,
+                                    color: Color(0xFFFFD700), size: 15),
+                                Expanded(
+                                  child: RotatedBox(
+                                    quarterTurns: 3,
+                                    child: SliderTheme(
+                                      data: SliderTheme.of(context).copyWith(
+                                        trackHeight: 2,
+                                        thumbShape: const RoundSliderThumbShape(
+                                            enabledThumbRadius: 6),
+                                      ),
+                                      child: Slider(
+                                        value: _exposureOffset.clamp(
+                                            _minExposure, _maxExposure),
+                                        min: _minExposure,
+                                        max: _maxExposure,
+                                        activeColor: const Color(0xFFFFD700),
+                                        inactiveColor: Colors.white24,
+                                        onChanged: (val) async {
+                                          setState(() => _exposureOffset = val);
+                                          try {
+                                            await _controller
+                                                ?.setExposureOffset(val);
+                                          } catch (_) {}
+                                        },
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        if (_countdownRemaining > 0)
+                          Center(
+                            child: Container(
+                              width: 100,
+                              height: 100,
+                              decoration: BoxDecoration(
+                                color: Colors.black.withValues(alpha: 0.65),
+                                shape: BoxShape.circle,
+                                border: Border.all(
+                                    color: const Color(0xFFFFD700), width: 3),
+                              ),
+                              alignment: Alignment.center,
+                              child: Text(
+                                '$_countdownRemaining',
+                                style: const TextStyle(
+                                  color: Color(0xFFFFD700),
+                                  fontSize: 50,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+// ===================================================================
+// 3. COMPACT BOTTOM DOCK (1 Combined Strip + Shutter Bar)
+// ===================================================================
+          Container(
+            padding: const EdgeInsets.fromLTRB(10, 8, 10, 10),
+            color: Colors.black,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                SizedBox(
+                  height: 32,
+                  child: ListView(
+                    scrollDirection: Axis.horizontal,
+                    children: [
+// Film Presets
+                      ...List.generate(_filmPresets.length, (i) {
+                        final selected = i == _selectedFilterIdx;
+                        final name = _filmPresets[i]['name'] as String;
+                        return GestureDetector(
+                          onTap: () {
+                            setState(() {
+                              _selectedFilterIdx = i;
+                              _aiStatusHint = "$name • Ready";
+                            });
+                          },
+                          child: Container(
+                            margin: const EdgeInsets.only(right: 6),
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 12, vertical: 6),
+                            decoration: BoxDecoration(
+                              color: selected
+                                  ? const Color(0xFFFFD700)
+                                  : const Color(0xFF1E1E1E),
+                              borderRadius: BorderRadius.circular(18),
+                            ),
+                            child: Center(
+                              child: Text(
+                                name,
+                                style: TextStyle(
+                                  color:
+                                      selected ? Colors.black : Colors.white70,
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                            ),
+                          ),
+                        );
+                      }),
+                      const VerticalDivider(color: Colors.white24, width: 14),
+// Effects & Timer Chips
+                      _buildCamFxChip(
+                        label:
+                            _timerSeconds == 0 ? 'Timer' : '${_timerSeconds}s',
+                        icon: Icons.timer_outlined,
+                        active: _timerSeconds > 0,
+                        onTap: () {
+                          setState(() {
+                            _timerSeconds = _timerSeconds == 0
+                                ? 3
+                                : (_timerSeconds == 3 ? 10 : 0);
+                          });
+                        },
                       ),
-                      child: Row(
-                        children: [
-                          Icon(
-                            _isRecording ? Icons.stop : Icons.auto_awesome,
+                      const SizedBox(width: 6),
+                      _buildCamFxChip(
+                        label: 'Beauty',
+                        icon: Icons.face_retouching_natural,
+                        active: _beautySmoothOn,
+                        onTap: () =>
+                            setState(() => _beautySmoothOn = !_beautySmoothOn),
+                      ),
+                      const SizedBox(width: 6),
+                      _buildCamFxChip(
+                        label: 'Bokeh',
+                        icon: Icons.blur_on_rounded,
+                        active: _portraitBokehOn,
+                        onTap: () => setState(
+                            () => _portraitBokehOn = !_portraitBokehOn),
+                      ),
+                      const SizedBox(width: 6),
+                      _buildCamFxChip(
+                        label: 'Prism',
+                        icon: Icons.flare_rounded,
+                        active: _prismGlowOn,
+                        onTap: () =>
+                            setState(() => _prismGlowOn = !_prismGlowOn),
+                      ),
+                      const SizedBox(width: 6),
+                      _buildCamFxChip(
+                        label: 'Cinema',
+                        icon: Icons.movie_filter_outlined,
+                        active: _cinemaBarsOn,
+                        onTap: () =>
+                            setState(() => _cinemaBarsOn = !_cinemaBarsOn),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                  children: [
+                    IconButton(
+                      onPressed: _isRecording ? null : _flipCamera,
+                      style: IconButton.styleFrom(
+                        backgroundColor: const Color(0xFF1E1E1E),
+                        padding: const EdgeInsets.all(12),
+                      ),
+                      icon: const Icon(Icons.flip_camera_ios_rounded,
+                          color: Colors.white, size: 22),
+                    ),
+                    GestureDetector(
+                      onTap: _takeManualVintagePhoto,
+                      child: Container(
+                        width: 64,
+                        height: 64,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          border: Border.all(
+                              color: const Color(0xFFFFD700), width: 4),
+                          color: Colors.white,
+                        ),
+                        child: const Icon(Icons.camera_alt_rounded,
+                            color: Colors.black, size: 28),
+                      ),
+                    ),
+                    GestureDetector(
+                      onTap: _toggleSmartVideoSession,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 14, vertical: 10),
+                        decoration: BoxDecoration(
+                          color: _isRecording
+                              ? Colors.redAccent
+                              : const Color(0xFF1E1E1E),
+                          borderRadius: BorderRadius.circular(24),
+                          border: Border.all(
                             color: _isRecording
                                 ? Colors.white
                                 : const Color(0xFFFFD700),
-                            size: 20,
                           ),
-                          const SizedBox(width: 6),
-                          Text(
-                            _isRecording ? 'STOP' : 'AI CAM',
-                            style: TextStyle(
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              _isRecording ? Icons.stop : Icons.auto_awesome,
                               color: _isRecording
                                   ? Colors.white
                                   : const Color(0xFFFFD700),
-                              fontWeight: FontWeight.bold,
-                              fontSize: 12,
+                              size: 18,
                             ),
-                          ),
-                        ],
+                            const SizedBox(width: 6),
+                            Text(
+                              _isRecording ? 'STOP' : 'AI CAM',
+                              style: TextStyle(
+                                color: _isRecording
+                                    ? Colors.white
+                                    : const Color(0xFFFFD700),
+                                fontWeight: FontWeight.bold,
+                                fontSize: 12,
+                              ),
+                            ),
+                          ],
+                        ),
                       ),
                     ),
-                  ),
-                ],
-              ),
-            ],
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _topIconBtn({
+    required IconData icon,
+    required bool isActive,
+    required VoidCallback onTap,
+  }) {
+    return Padding(
+      padding: const EdgeInsets.only(left: 4),
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(20),
+        child: Container(
+          padding: const EdgeInsets.all(7),
+          decoration: BoxDecoration(
+            color: isActive ? const Color(0xFFFFD700) : const Color(0xFF1E1E1E),
+            shape: BoxShape.circle,
+          ),
+          child: Icon(
+            icon,
+            size: 16,
+            color: isActive ? Colors.black : Colors.white70,
           ),
         ),
-      ],
+      ),
     );
   }
 }
@@ -2051,6 +2166,9 @@ class _RuleOfThirdsPainter extends CustomPainter {
 
 // ============================================================================
 // TAB 2: PRIVATE PHOTO VAULT GALLERY
+// ============================================================================
+// TAB 2: PRIVATE PHOTO VAULT GALLERY
+// ============================================================================
 class VaultGalleryTab extends StatelessWidget {
   final List<VintageShot> shots;
   final Function(VintageShot) onDeleteShot;
@@ -2067,58 +2185,6 @@ class VaultGalleryTab extends StatelessWidget {
       return Image.memory(base64Decode(base64Str), fit: fit);
     }
     return Image.file(File(path), fit: fit);
-  }
-
-  Future<void> _exportPolaroidFromVault(
-      BuildContext context, VintageShot shot) async {
-    try {
-      Uint8List rawBytes;
-      if (kIsWeb && shot.filePath.startsWith('data:')) {
-        rawBytes = base64Decode(shot.filePath.split(',').last);
-      } else {
-        rawBytes = await File(shot.filePath).readAsBytes();
-      }
-
-      final String dateStr = DateFormat('MMM dd, yyyy').format(shot.capturedAt);
-      final String caption = '${shot.filterName}  •  $dateStr';
-
-      final Uint8List polaroidJpg = await compute(
-        _buildPolaroidFrameIsolate,
-        {'bytes': rawBytes, 'caption': caption},
-      );
-
-      final String id = DateTime.now().millisecondsSinceEpoch.toString();
-      if (kIsWeb) {
-        if (!context.mounted) return;
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Nabuo na ang Polaroid Frame!'),
-            backgroundColor: Colors.green,
-          ),
-        );
-        return;
-      }
-
-      final dir = await getApplicationDocumentsDirectory();
-      final String outPath = '${dir.path}/pitik_polaroid_$id.jpg';
-      await File(outPath).writeAsBytes(polaroidJpg);
-      await GallerySaver.saveImage(outPath, albumName: 'Pitik Ko');
-
-      if (!context.mounted) return;
-      HapticFeedback.mediumImpact();
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Na-save na ang Polaroid Frame sa Gallery!'),
-          backgroundColor: Colors.green,
-        ),
-      );
-      await Share.shareXFiles(
-        [XFile(outPath)],
-        text: 'Captured with Pitik Ko (${shot.filterName})',
-      );
-    } catch (e) {
-      debugPrint('Polaroid export error: $e');
-    }
   }
 
   @override
@@ -2159,61 +2225,143 @@ class VaultGalleryTab extends StatelessWidget {
                 final shot = shots[idx];
                 return GestureDetector(
                   onTap: () {
+                    final TransformationController viewerCtrl =
+                        TransformationController();
                     showDialog(
                       context: context,
-                      builder: (dialogCtx) => Dialog(
-                        backgroundColor: const Color(0xFF1E1E1E),
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            _buildShotImage(shot.filePath, fit: BoxFit.contain),
-                            Padding(
-                              padding: const EdgeInsets.all(12),
-                              child: Row(
-                                mainAxisAlignment:
-                                    MainAxisAlignment.spaceAround,
-                                children: [
-                                  if (!kIsWeb)
+                      useSafeArea: false,
+                      builder: (dialogCtx) => Dialog.fullscreen(
+                        backgroundColor: Colors.black,
+                        child: SafeArea(
+                          child: Column(
+                            children: [
+                              // Top bar: Hint, Reset Zoom, at Close
+                              Container(
+                                color: const Color(0xFF141414),
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 12, vertical: 6),
+                                child: Row(
+                                  mainAxisAlignment:
+                                      MainAxisAlignment.spaceBetween,
+                                  children: [
+                                    Expanded(
+                                      child: Text(
+                                        shot.filterName,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          color: Color(0xFFFFD700),
+                                          fontWeight: FontWeight.bold,
+                                          fontSize: 14,
+                                        ),
+                                      ),
+                                    ),
+                                    Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        IconButton(
+                                          tooltip: 'Reset Zoom',
+                                          icon: const Icon(
+                                              Icons.zoom_out_map_rounded,
+                                              color: Color(0xFFFFD700),
+                                              size: 22),
+                                          onPressed: () {
+                                            viewerCtrl.value =
+                                                Matrix4.identity();
+                                          },
+                                        ),
+                                        IconButton(
+                                          tooltip: 'Close',
+                                          icon: const Icon(Icons.close_rounded,
+                                              color: Colors.white, size: 26),
+                                          onPressed: () =>
+                                              Navigator.pop(dialogCtx),
+                                        ),
+                                      ],
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              // Full-Screen Zoomable Image Area
+                              Expanded(
+                                child: SizedBox.expand(
+                                  child: GestureDetector(
+                                    onDoubleTap: () {
+                                      if (viewerCtrl.value.getMaxScaleOnAxis() >
+                                          1.1) {
+                                        viewerCtrl.value = Matrix4.identity();
+                                      } else {
+                                        viewerCtrl.value = Matrix4.identity()
+                                          ..scaleByDouble(2.5, 2.5, 1.0, 1.0);
+                                      }
+                                    },
+                                    child: InteractiveViewer(
+                                      transformationController: viewerCtrl,
+                                      minScale: 1.0,
+                                      maxScale: 6.0,
+                                      panEnabled: true,
+                                      scaleEnabled: true,
+                                      boundaryMargin:
+                                          const EdgeInsets.all(double.infinity),
+                                      child: Center(
+                                        child: _buildShotImage(shot.filePath,
+                                            fit: BoxFit.contain),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              // Bottom Action Bar
+                              Container(
+                                color: const Color(0xFF141414),
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 16, vertical: 10),
+                                child: Row(
+                                  mainAxisAlignment:
+                                      MainAxisAlignment.spaceAround,
+                                  children: [
+                                    if (!kIsWeb)
+                                      TextButton.icon(
+                                        onPressed: () {
+                                          Share.shareXFiles(
+                                              [XFile(shot.filePath)],
+                                              text:
+                                                  'Pitik Ko: ${shot.filterName}');
+                                        },
+                                        icon: const Icon(Icons.share,
+                                            color: Color(0xFFFFD700)),
+                                        label: const Text('Share',
+                                            style: TextStyle(
+                                                color: Color(0xFFFFD700))),
+                                      ),
                                     TextButton.icon(
                                       onPressed: () {
-                                        Share.shareXFiles(
-                                            [XFile(shot.filePath)],
-                                            text:
-                                                'Pitik Ko: ${shot.filterName}');
+                                        Navigator.pop(dialogCtx);
+                                        _exportPolaroidFromVault(context, shot);
                                       },
-                                      icon: const Icon(Icons.share,
+                                      icon: const Icon(
+                                          Icons.photo_album_outlined,
                                           color: Color(0xFFFFD700)),
-                                      label: const Text('Share',
+                                      label: const Text('Polaroid',
                                           style: TextStyle(
-                                              color: Color(0xFFFFD700))),
+                                              color: Color(0xFFFFD700),
+                                              fontWeight: FontWeight.bold)),
                                     ),
-                                  TextButton.icon(
-                                    onPressed: () {
-                                      Navigator.pop(dialogCtx);
-                                      _exportPolaroidFromVault(context, shot);
-                                    },
-                                    icon: const Icon(Icons.photo_album_outlined,
-                                        color: Color(0xFFFFD700)),
-                                    label: const Text('Polaroid',
-                                        style: TextStyle(
-                                            color: Color(0xFFFFD700),
-                                            fontWeight: FontWeight.bold)),
-                                  ),
-                                  TextButton.icon(
-                                    onPressed: () {
-                                      Navigator.pop(dialogCtx);
-                                      onDeleteShot(shot);
-                                    },
-                                    icon: const Icon(Icons.delete,
-                                        color: Colors.redAccent),
-                                    label: const Text('Delete',
-                                        style:
-                                            TextStyle(color: Colors.redAccent)),
-                                  ),
-                                ],
+                                    TextButton.icon(
+                                      onPressed: () {
+                                        Navigator.pop(dialogCtx);
+                                        onDeleteShot(shot);
+                                      },
+                                      icon: const Icon(Icons.delete,
+                                          color: Colors.redAccent),
+                                      label: const Text('Delete',
+                                          style: TextStyle(
+                                              color: Colors.redAccent)),
+                                    ),
+                                  ],
+                                ),
                               ),
-                            )
-                          ],
+                            ],
+                          ),
                         ),
                       ),
                     );
@@ -2399,7 +2547,7 @@ class _StudioImportTabState extends State<StudioImportTab>
 
     setState(() {
       _isProcessing = true;
-      _renderStatusText = 'Uploading Photo to Hugging Face AI...';
+      _renderStatusText = 'Preparing Photo for Neural AI...';
     });
     _scanController.repeat(reverse: true);
 
@@ -2407,7 +2555,6 @@ class _StudioImportTabState extends State<StudioImportTab>
       final prefs = await SharedPreferences.getInstance();
       final String hfToken = prefs.getString('hf_token') ?? '';
 
-      // 1. Colorize base muna para natural ang skin & suit tone
       final Uint8List colorizedBase = await compute(
         _proOfflineEnhancerIsolate,
         _EnhanceParams(
@@ -2422,132 +2569,157 @@ class _StudioImportTabState extends State<StudioImportTab>
         if (hfToken.isNotEmpty) 'Authorization': 'Bearer $hfToken',
       };
 
-      // Buong domain ng public CodeFormer Space (constructed safely)
-      const String spaceHost = 'sczhou-codeformer' '.' 'hf.space';
-      final String spaceOrigin = 'https://$spaceHost';
+      final List<String> spaceHosts = [
+        'sczhou-codeformer' '.' 'hf.space',
+        'akhaliq-codeformer' '.' 'hf.space',
+      ];
 
-      // 2. Step A: I-upload muna ang JPEG bytes sa Gradio /gradio_api/upload
-      final varUploadReq = http.MultipartRequest(
-        'POST',
-        Uri.parse('$spaceOrigin/gradio_api/upload'),
-      );
-      varUploadReq.headers.addAll(authHeaders);
-      varUploadReq.files.add(
-        http.MultipartFile.fromBytes(
-          'files',
-          colorizedBase,
-          filename: 'portrait.jpg',
-        ),
-      );
+      String? lastErr;
 
-      final streamedUpload =
-          await varUploadReq.send().timeout(const Duration(seconds: 25));
-      final uploadRes = await http.Response.fromStream(streamedUpload);
-
-      if (uploadRes.statusCode != 200) {
-        throw Exception(
-            'Upload HTTP ${uploadRes.statusCode}: ${uploadRes.body.length > 60 ? uploadRes.body.substring(0, 60) : uploadRes.body}');
-      }
-
-      final List<dynamic> uploadedPaths = jsonDecode(uploadRes.body);
-      if (uploadedPaths.isEmpty) {
-        throw Exception('Walang uploaded path mula sa server');
-      }
-      final String serverFilePath = uploadedPaths.first.toString();
-
-      if (mounted) {
-        setState(
-            () => _renderStatusText = 'AI Reconstructing Face (CodeFormer)...');
-      }
-
-      // 3. Step B: Tawagin ang /gradio_api/call/predict gamit ang uploaded file path
-      final http.Response submitRes = await http
-          .post(
-            Uri.parse('$spaceOrigin/gradio_api/call/predict'),
-            headers: {
-              'Content-Type': 'application/json',
-              ...authHeaders,
-            },
-            body: jsonEncode({
-              'data': [
-                {
-                  'path': serverFilePath,
-                  'meta': {'_type': 'gradio.FileData'},
-                },
-                true, // Face align
-                true, // Background enhance
-                true, // Face upsample
-                _upscale2x ? 2 : 1,
-                0.70, // Fidelity
-              ],
-            }),
-          )
-          .timeout(const Duration(seconds: 25));
-
-      if (submitRes.statusCode != 200) {
-        throw Exception('Predict HTTP ${submitRes.statusCode}');
-      }
-
-      final Map<String, dynamic> submitJson = jsonDecode(submitRes.body);
-      final String? eventId = submitJson['event_id']?.toString();
-      if (eventId == null || eventId.isEmpty) {
-        throw Exception('Walang event_id mula sa AI server');
-      }
-
-      // 4. Step C: Kunin ang restored image URL mula sa SSE result endpoint
-      final http.Response streamRes = await http
-          .get(
-            Uri.parse('$spaceOrigin/gradio_api/call/predict/$eventId'),
-            headers: authHeaders,
-          )
-          .timeout(const Duration(seconds: 60));
-
-      if (streamRes.statusCode == 200) {
-        final String body = streamRes.body;
-        if (body.contains('event: error')) {
-          throw Exception('Nag-error ang GPU Space habang nagre-restore');
-        }
-
-        final RegExp urlMatch = RegExp(r'"url"\s*:\s*"([^"]+)"');
-        final Match? match = urlMatch.firstMatch(body);
-
-        if (match != null) {
-          String outImgUrl = match.group(1)!;
-          if (outImgUrl.startsWith('/')) {
-            outImgUrl = '$spaceOrigin$outImgUrl';
+      for (final host in spaceHosts) {
+        try {
+          final String spaceOrigin = 'https://$host';
+          if (mounted) {
+            setState(() => _renderStatusText = 'Waking up Neural GPU...');
           }
 
-          final http.Response imgRes = await http
-              .get(Uri.parse(outImgUrl), headers: authHeaders)
+          // Step 0: Wake-up ping para magising ang sleeping HF Space
+          await http
+              .get(Uri.parse('$spaceOrigin/config'), headers: authHeaders)
+              .timeout(const Duration(seconds: 12));
+
+          if (mounted) {
+            setState(() => _renderStatusText = 'Uploading to Neural AI...');
+          }
+
+          // Step A: Upload JPEG bytes
+          final uploadReq = http.MultipartRequest(
+            'POST',
+            Uri.parse('$spaceOrigin/gradio_api/upload'),
+          );
+          uploadReq.headers.addAll(authHeaders);
+          uploadReq.files.add(
+            http.MultipartFile.fromBytes(
+              'files',
+              colorizedBase,
+              filename: 'portrait.jpg',
+            ),
+          );
+
+          final streamedUpload =
+              await uploadReq.send().timeout(const Duration(seconds: 20));
+          final uploadRes = await http.Response.fromStream(streamedUpload);
+
+          if (uploadRes.statusCode != 200) {
+            lastErr = 'HTTP ${uploadRes.statusCode}';
+            continue;
+          }
+
+          final List<dynamic> uploadedPaths = jsonDecode(uploadRes.body);
+          if (uploadedPaths.isEmpty) continue;
+          final String serverFilePath = uploadedPaths.first.toString();
+
+          if (mounted) {
+            setState(() =>
+                _renderStatusText = 'AI Reconstructing Face (CodeFormer)...');
+          }
+
+          // Step B: Submit prediction
+          final http.Response submitRes = await http
+              .post(
+                Uri.parse('$spaceOrigin/gradio_api/call/predict'),
+                headers: {
+                  'Content-Type': 'application/json',
+                  ...authHeaders,
+                },
+                body: jsonEncode({
+                  'data': [
+                    {
+                      'path': serverFilePath,
+                      'url': '$spaceOrigin/gradio_api/file=$serverFilePath',
+                      'orig_name': 'portrait.jpg',
+                      'meta': {'_type': 'gradio.FileData'},
+                    },
+                    true,
+                    true,
+                    true,
+                    _upscale2x ? 2 : 1,
+                    0.70,
+                  ],
+                }),
+              )
               .timeout(const Duration(seconds: 25));
 
-          if (imgRes.statusCode == 200 && mounted) {
-            setState(() {
-              _displayBytes = imgRes.bodyBytes;
-              _selectedMode = 'Neural AI HD';
-              _sliderPosition = 0.5;
-              _isProcessing = false;
-            });
-            HapticFeedback.heavyImpact();
-            ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(
-                content: Text('Tapos na ang Neural AI Face Restoration!'),
-                backgroundColor: Colors.green,
-              ),
-            );
-            return;
+          if (submitRes.statusCode != 200) {
+            lastErr = 'HTTP ${submitRes.statusCode}';
+            continue;
           }
+
+          final Map<String, dynamic> submitJson = jsonDecode(submitRes.body);
+          final String? eventId = submitJson['event_id']?.toString();
+          if (eventId == null || eventId.isEmpty) continue;
+
+          // Step C: Kunin ang result
+          final http.Response streamRes = await http
+              .get(
+                Uri.parse('$spaceOrigin/gradio_api/call/predict/$eventId'),
+                headers: authHeaders,
+              )
+              .timeout(const Duration(seconds: 60));
+
+          if (streamRes.statusCode == 200 &&
+              !streamRes.body.contains('event: error')) {
+            final RegExp urlMatch = RegExp(r'"url"\s*:\s*"([^"]+)"');
+            final Match? match = urlMatch.firstMatch(streamRes.body);
+
+            if (match != null) {
+              String outImgUrl = match.group(1)!;
+              if (outImgUrl.startsWith('/')) {
+                outImgUrl = '$spaceOrigin$outImgUrl';
+              }
+
+              final http.Response imgRes = await http
+                  .get(Uri.parse(outImgUrl), headers: authHeaders)
+                  .timeout(const Duration(seconds: 25));
+
+              if (imgRes.statusCode == 200 && mounted) {
+                setState(() {
+                  _displayBytes = imgRes.bodyBytes;
+                  _selectedMode = 'Neural AI HD';
+                  _sliderPosition = 0.5;
+                  _isProcessing = false;
+                });
+                HapticFeedback.heavyImpact();
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(
+                    content: Text('Tapos na ang Neural AI Face Restoration!'),
+                    backgroundColor: Colors.green,
+                  ),
+                );
+                return;
+              }
+            }
+          }
+          lastErr = 'Queue timeout';
+        } catch (innerErr) {
+          lastErr = innerErr.toString();
+          continue;
         }
       }
 
-      throw Exception(
-          'Hindi natapos ang AI queue (HTTP ${streamRes.statusCode})');
+      throw Exception(lastErr ?? 'Cloud GPU busy');
     } catch (e) {
-      debugPrint('Free HF CodeFormer error: $e');
+      debugPrint('Free HF CodeFormer fallback: $e');
       if (mounted) {
+        final prefs = await SharedPreferences.getInstance();
+        final bool hasToken = (prefs.getString('hf_token') ?? '').isNotEmpty;
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text('$e — nag-switch sa Offline DSLR Studio HD!'),
+            content: Text(
+              hasToken
+                  ? 'Naka-sleep pa ang Cloud GPU — nag-switch sa Offline DSLR HD!'
+                  : 'Maglagay ng libreng HF Token sa Settings para sa Cloud GPU (Offline HD muna ang ginamit).',
+            ),
             backgroundColor: Colors.orange,
           ),
         );
@@ -2581,9 +2753,15 @@ class _StudioImportTabState extends State<StudioImportTab>
     final XFile? picked = await picker.pickImage(source: ImageSource.gallery);
     if (picked == null) return;
 
+    final Uint8List rawBytes = await picked.readAsBytes();
+
+    // Ipakita AGAD ang napiling litrato para tumakbo sa ibabaw nito ang laser scan effect
     setState(() {
+      _originalBytes = rawBytes;
+      _displayBytes = rawBytes;
+      _preparedBaseBytes = null;
       _isProcessing = true;
-      _renderStatusText = 'Loading Photo...';
+      _renderStatusText = 'Analyzing & Cleaning Photo...';
       _isZoomedIn = false;
       _zoomController.value = Matrix4.identity();
       _customBrightness = 0.0;
@@ -2594,16 +2772,19 @@ class _StudioImportTabState extends State<StudioImportTab>
     _scanController.repeat(reverse: true);
 
     try {
-      final Uint8List rawBytes = await picked.readAsBytes();
       final Uint8List normalizedOriginal =
           await compute(_normalizeImageIsolate, rawBytes);
       final Uint8List preparedBase = await compute(
         _prepareBaseImageIsolate,
         {'bytes': normalizedOriginal, 'upscale2x': _upscale2x},
       );
-      _originalBytes = normalizedOriginal;
-      _preparedBaseBytes = preparedBase;
-      _displayBytes = normalizedOriginal;
+
+      if (!mounted) return;
+      setState(() {
+        _originalBytes = normalizedOriginal;
+        _preparedBaseBytes = preparedBase;
+        _displayBytes = normalizedOriginal;
+      });
 
       await _runLocalEnhancement();
     } catch (e) {
@@ -2640,7 +2821,8 @@ class _StudioImportTabState extends State<StudioImportTab>
             sharpness: _customSharpness,
           ),
         ),
-        Future.delayed(const Duration(milliseconds: 280)),
+        // Minimum 1.1s para makita nang buo ang golden laser scan sweep
+        Future.delayed(const Duration(milliseconds: 1100)),
       ]);
 
       final Uint8List enhanced = results[0] as Uint8List;
@@ -3281,6 +3463,8 @@ class _StudioImportTabState extends State<StudioImportTab>
                                         ? '2x HD Upscaling...'
                                         : 'Resetting 1x Resolution...';
                                   });
+                                  _scanController.repeat(reverse: true);
+
                                   if (_originalBytes != null) {
                                     _preparedBaseBytes = await compute(
                                       _prepareBaseImageIsolate,
@@ -3302,14 +3486,23 @@ class _StudioImportTabState extends State<StudioImportTab>
                                 onPressed:
                                     _isProcessing ? null : _pickAndRestorePhoto,
                                 style: OutlinedButton.styleFrom(
-                                  foregroundColor: Colors.white,
+                                  foregroundColor: Colors.white70,
                                   side: const BorderSide(color: Colors.white24),
                                   padding:
                                       const EdgeInsets.symmetric(vertical: 13),
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(24),
+                                  ),
                                 ),
                                 icon: const Icon(Icons.refresh, size: 17),
-                                label: const Text('Ibang Pic',
-                                    style: TextStyle(fontSize: 12)),
+                                label: const Text(
+                                  'Palit',
+                                  maxLines: 1,
+                                  softWrap: false,
+                                  style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w600),
+                                ),
                               ),
                             ),
                             const SizedBox(width: 8),
@@ -3324,13 +3517,20 @@ class _StudioImportTabState extends State<StudioImportTab>
                                       color: Color(0xFFFFD700)),
                                   padding:
                                       const EdgeInsets.symmetric(vertical: 13),
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(24),
+                                  ),
                                 ),
                                 icon:
                                     const Icon(Icons.compare_rounded, size: 17),
-                                label: const Text('Collage',
-                                    style: TextStyle(
-                                        fontSize: 12,
-                                        fontWeight: FontWeight.bold)),
+                                label: const Text(
+                                  'Collage',
+                                  maxLines: 1,
+                                  softWrap: false,
+                                  style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.bold),
+                                ),
                               ),
                             ),
                             const SizedBox(width: 8),
@@ -3344,14 +3544,19 @@ class _StudioImportTabState extends State<StudioImportTab>
                                   foregroundColor: Colors.black,
                                   padding:
                                       const EdgeInsets.symmetric(vertical: 13),
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(24),
+                                  ),
                                 ),
                                 icon: const Icon(Icons.check_circle_rounded,
-                                    size: 18),
+                                    size: 17),
                                 label: const Text(
                                   'SAVE HD',
+                                  maxLines: 1,
+                                  softWrap: false,
                                   style: TextStyle(
-                                      fontWeight: FontWeight.bold,
-                                      fontSize: 12.5),
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.bold),
                                 ),
                               ),
                             ),
@@ -3550,19 +3755,30 @@ Uint8List _prepareBaseImageIsolate(Map<String, dynamic> args) {
   return Uint8List.fromList(img.encodeJpg(src, quality: 94));
 }
 
-// Step B: Fast Tone, Colorize & Fine-Tune Pass (Tumatakbo nang wala pang 150ms!)
 Uint8List _proOfflineEnhancerIsolate(_EnhanceParams params) {
   img.Image? src = img.decodeImage(params.bytes);
   if (src == null) return params.bytes;
 
-  final bool isColorizeMode = params.mode == 'DSLR Studio Colorize';
-  final double s = params.strength;
+  // 0. 2x Super-Resolution Upscale (kung naka-ON ang toggle)
+  if (params.upscale2x) {
+    final int targetW = (src.width * 2).clamp(1, 3200);
+    final int targetH = (src.height * 2).clamp(1, 3200);
+    src = img.copyResize(
+      src,
+      width: targetW,
+      height: targetH,
+      interpolation: img.Interpolation.cubic,
+    );
+  }
 
-  // 1. Single Edge-Preserving Smooth Pass (Walang extra clones)
+  final bool isColorizeMode = params.mode == 'DSLR Studio Colorize';
+  final double s = params.strength.clamp(0.0, 1.0);
+
+  // 1. Edge-Preserving Skin & Grain Denoise
   final int blurRadius =
       (isColorizeMode || params.mode == 'Old Photo De-Fade') ? 2 : 1;
-  final double denoiseMix = isColorizeMode ? 0.72 : 0.60;
-  const double edgeThreshold = 34.0;
+  final double denoiseMix = isColorizeMode ? 0.78 : 0.60;
+  const double edgeThreshold = 32.0;
 
   final img.Image smoothed =
       img.gaussianBlur(img.Image.from(src), radius: blurRadius);
@@ -3582,16 +3798,21 @@ Uint8List _proOfflineEnhancerIsolate(_EnhanceParams params) {
     }
   }
 
-  // 2. Fast Auto-Levels
+  // 2. Smart Auto-Levels (Luminance-locked sa Colorize para iwas weird color cast)
   final List<int> histR = List<int>.filled(256, 0);
   final List<int> histG = List<int>.filled(256, 0);
   final List<int> histB = List<int>.filled(256, 0);
+  final List<int> histLum = List<int>.filled(256, 0);
   int totalPixels = 0;
 
   for (final p in src) {
-    histR[p.r.toInt().clamp(0, 255)]++;
-    histG[p.g.toInt().clamp(0, 255)]++;
-    histB[p.b.toInt().clamp(0, 255)]++;
+    final int r = p.r.toInt().clamp(0, 255);
+    final int g = p.g.toInt().clamp(0, 255);
+    final int b = p.b.toInt().clamp(0, 255);
+    histR[r]++;
+    histG[g]++;
+    histB[b]++;
+    histLum[(0.299 * r + 0.587 * g + 0.114 * b).round().clamp(0, 255)]++;
     totalPixels++;
   }
 
@@ -3606,18 +3827,25 @@ Uint8List _proOfflineEnhancerIsolate(_EnhanceParams params) {
   }
 
   final double clipPct = isColorizeMode ? 0.015 : 0.010;
-  final int minR = findPercentile(histR, clipPct);
-  final int maxR = findPercentile(histR, 1.0 - clipPct);
-  final int minG = findPercentile(histG, clipPct);
-  final int maxG = findPercentile(histG, 1.0 - clipPct);
-  final int minB = findPercentile(histB, clipPct);
-  final int maxB = findPercentile(histB, 1.0 - clipPct);
+  final int minL = findPercentile(histLum, clipPct);
+  final int maxL = findPercentile(histLum, 1.0 - clipPct);
+  final double scaleLum = maxL > minL ? 255.0 / (maxL - minL) : 1.0;
 
-  final double scaleR = maxR > minR ? 255.0 / (maxR - minR) : 1.0;
-  final double scaleG = maxG > minG ? 255.0 / (maxG - minG) : 1.0;
-  final double scaleB = maxB > minB ? 255.0 / (maxB - minB) : 1.0;
+  final int minR = isColorizeMode ? minL : findPercentile(histR, clipPct);
+  final int maxR = isColorizeMode ? maxL : findPercentile(histR, 1.0 - clipPct);
+  final int minG = isColorizeMode ? minL : findPercentile(histG, clipPct);
+  final int maxG = isColorizeMode ? maxL : findPercentile(histG, 1.0 - clipPct);
+  final int minB = isColorizeMode ? minL : findPercentile(histB, clipPct);
+  final int maxB = isColorizeMode ? maxL : findPercentile(histB, 1.0 - clipPct);
 
-  // 3. Mode Grading + Custom Fine-Tune Sliders
+  final double scaleR =
+      isColorizeMode ? scaleLum : (maxR > minR ? 255.0 / (maxR - minR) : 1.0);
+  final double scaleG =
+      isColorizeMode ? scaleLum : (maxG > minG ? 255.0 / (maxG - minG) : 1.0);
+  final double scaleB =
+      isColorizeMode ? scaleLum : (maxB > minB ? 255.0 / (maxB - minB) : 1.0);
+
+  // 3. Mode Grading + Enhanced DSLR Studio Colorize
   double satBoost = 1.18;
   double contrastBoost = 1.10;
   double shadowLift = 0.12;
@@ -3626,10 +3854,10 @@ Uint8List _proOfflineEnhancerIsolate(_EnhanceParams params) {
 
   switch (params.mode) {
     case 'DSLR Studio Colorize':
-      satBoost = 1.16;
-      contrastBoost = 1.18;
-      shadowLift = 0.04;
-      sharpAmount = 0.60;
+      satBoost = 1.22;
+      contrastBoost = 1.16;
+      shadowLift = 0.08;
+      sharpAmount = 0.65;
       break;
     case 'Face & Portrait HD':
       satBoost = 1.12;
@@ -3662,76 +3890,99 @@ Uint8List _proOfflineEnhancerIsolate(_EnhanceParams params) {
   }
 
   for (final p in src) {
-    double r = ((p.r - minR) * scaleR).clamp(0, 255);
-    double g = ((p.g - minG) * scaleG).clamp(0, 255);
-    double b = ((p.b - minB) * scaleB).clamp(0, 255);
+    final double origR = ((p.r - minR) * scaleR).clamp(0.0, 255.0);
+    final double origG = ((p.g - minG) * scaleG).clamp(0.0, 255.0);
+    final double origB = ((p.b - minB) * scaleB).clamp(0.0, 255.0);
+
+    double r = origR;
+    double g = origG;
+    double b = origB;
 
     if (isColorizeMode) {
       final double baseLum = 0.299 * r + 0.587 * g + 0.114 * b;
       final double norm = (baseLum / 255.0).clamp(0.0, 1.0);
-      final double sCurve = norm < 0.5
-          ? 2.0 * norm * norm
-          : 1.0 - 2.0 * (1.0 - norm) * (1.0 - norm);
-      final double cleanLum =
-          (baseLum * 0.45 + (sCurve * 255.0) * 0.55).clamp(0, 255);
 
-      if (cleanLum < 75) {
-        final double t = cleanLum / 75.0;
-        r = (cleanLum * 0.94).clamp(0, 255);
-        g = (cleanLum * 0.97).clamp(0, 255);
-        b = (cleanLum * (1.05 - 0.03 * t)).clamp(0, 255);
+      final double liftedNorm = norm + shadowLift * (1.0 - norm) * (1.0 - norm);
+      final double clampedNorm = liftedNorm.clamp(0.0, 1.0);
+      final double sCurve = clampedNorm < 0.5
+          ? 2.0 * clampedNorm * clampedNorm
+          : 1.0 - 2.0 * (1.0 - clampedNorm) * (1.0 - clampedNorm);
+      final double cleanLum =
+          (baseLum * 0.48 + (sCurve * 255.0) * 0.52).clamp(0.0, 255.0);
+
+      if (cleanLum < 70) {
+        final double t = cleanLum / 70.0;
+        r = (cleanLum * (0.93 + 0.03 * t)).clamp(0.0, 255.0);
+        g = (cleanLum * (0.96 + 0.02 * t)).clamp(0.0, 255.0);
+        b = (cleanLum * (1.06 - 0.03 * t)).clamp(0.0, 255.0);
+      } else if (cleanLum < 105) {
+        final double w = ((cleanLum - 70.0) / 35.0).clamp(0.0, 1.0);
+        r = (cleanLum + 16.0 * w + 3.0).clamp(0.0, 255.0);
+        g = (cleanLum + 3.0 * w).clamp(0.0, 255.0);
+        b = (cleanLum - 11.0 * w).clamp(0.0, 255.0);
       } else if (cleanLum < 195) {
-        final double skinWeight =
-            1.0 - ((cleanLum - 135.0).abs() / 65.0).clamp(0.0, 1.0);
-        r = (cleanLum + 22.0 * skinWeight + 4.0).clamp(0, 255);
-        g = (cleanLum + 5.0 * skinWeight).clamp(0, 255);
-        b = (cleanLum - 18.0 * skinWeight - 3.0).clamp(0, 255);
+        final double skinBell =
+            1.0 - ((cleanLum - 148.0).abs() / 48.0).clamp(0.0, 1.0);
+        r = (cleanLum + 24.0 * skinBell + 5.0).clamp(0.0, 255.0);
+        g = (cleanLum + 8.0 * skinBell + 1.0).clamp(0.0, 255.0);
+        b = (cleanLum - 19.0 * skinBell - 3.0).clamp(0.0, 255.0);
       } else {
         final double hiWeight = ((cleanLum - 195.0) / 60.0).clamp(0.0, 1.0);
-        r = (cleanLum + 4.0 * (1.0 - hiWeight)).clamp(0, 255);
-        g = (cleanLum + 1.0 * (1.0 - hiWeight)).clamp(0, 255);
-        b = (cleanLum - 2.0 * (1.0 - hiWeight) + 3.0 * hiWeight).clamp(0, 255);
+        r = (cleanLum + 5.0 * (1.0 - hiWeight)).clamp(0.0, 255.0);
+        g = (cleanLum + 2.0 * (1.0 - hiWeight)).clamp(0.0, 255.0);
+        b = (cleanLum - 3.0 * (1.0 - hiWeight) + 2.0 * hiWeight)
+            .clamp(0.0, 255.0);
       }
 
-      r = (r * 0.78 + ((p.r - minR) * scaleR).clamp(0, 255) * 0.22)
-          .clamp(0, 255);
-      g = (g * 0.78 + ((p.g - minG) * scaleG).clamp(0, 255) * 0.22)
-          .clamp(0, 255);
-      b = (b * 0.78 + ((p.b - minB) * scaleB).clamp(0, 255) * 0.22)
-          .clamp(0, 255);
+      final double maxOrig = origR > origG
+          ? (origR > origB ? origR : origB)
+          : (origG > origB ? origG : origB);
+      final double minOrig = origR < origG
+          ? (origR < origB ? origR : origB)
+          : (origG < origB ? origG : origB);
+      final double origBlend = (maxOrig - minOrig) > 20 ? 0.30 : 0.15;
+
+      r = (r * (1.0 - origBlend) + origR * origBlend).clamp(0.0, 255.0);
+      g = (g * (1.0 - origBlend) + origG * origBlend).clamp(0.0, 255.0);
+      b = (b * (1.0 - origBlend) + origB * origBlend).clamp(0.0, 255.0);
+
+      final double cLum = 0.299 * r + 0.587 * g + 0.114 * b;
+      r = (cLum + (r - cLum) * satBoost).clamp(0.0, 255.0);
+      g = (cLum + (g - cLum) * satBoost).clamp(0.0, 255.0);
+      b = (cLum + (b - cLum) * satBoost).clamp(0.0, 255.0);
     } else {
       final double lumNorm = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
       final double liftFactor =
           1.0 + shadowLift * (1.0 - lumNorm) * (1.0 - lumNorm);
-      r = (r * liftFactor + warmthShift).clamp(0, 255);
-      g = (g * liftFactor).clamp(0, 255);
-      b = (b * liftFactor - warmthShift).clamp(0, 255);
+      r = (r * liftFactor + warmthShift).clamp(0.0, 255.0);
+      g = (g * liftFactor).clamp(0.0, 255.0);
+      b = (b * liftFactor - warmthShift).clamp(0.0, 255.0);
 
-      r = ((r - 128) * contrastBoost + 128).clamp(0, 255);
-      g = ((g - 128) * contrastBoost + 128).clamp(0, 255);
-      b = ((b - 128) * contrastBoost + 128).clamp(0, 255);
+      r = ((r - 128) * contrastBoost + 128).clamp(0.0, 255.0);
+      g = ((g - 128) * contrastBoost + 128).clamp(0.0, 255.0);
+      b = ((b - 128) * contrastBoost + 128).clamp(0.0, 255.0);
 
       final double lum = 0.299 * r + 0.587 * g + 0.114 * b;
-      r = (lum + (r - lum) * satBoost).clamp(0, 255);
-      g = (lum + (g - lum) * satBoost).clamp(0, 255);
-      b = (lum + (b - lum) * satBoost).clamp(0, 255);
+      r = (lum + (r - lum) * satBoost).clamp(0.0, 255.0);
+      g = (lum + (g - lum) * satBoost).clamp(0.0, 255.0);
+      b = (lum + (b - lum) * satBoost).clamp(0.0, 255.0);
     }
 
     // Custom Sliders
     if (params.brightness != 0.0) {
-      r = (r + params.brightness).clamp(0, 255);
-      g = (g + params.brightness).clamp(0, 255);
-      b = (b + params.brightness).clamp(0, 255);
+      r = (r + params.brightness).clamp(0.0, 255.0);
+      g = (g + params.brightness).clamp(0.0, 255.0);
+      b = (b + params.brightness).clamp(0.0, 255.0);
     }
     if (params.warmth != 0.0) {
-      r = (r + params.warmth).clamp(0, 255);
-      b = (b - params.warmth).clamp(0, 255);
+      r = (r + params.warmth).clamp(0.0, 255.0);
+      b = (b - params.warmth).clamp(0.0, 255.0);
     }
     if (params.contrast != 0.0) {
       final double cFactor = 1.0 + params.contrast;
-      r = ((r - 128) * cFactor + 128).clamp(0, 255);
-      g = ((g - 128) * cFactor + 128).clamp(0, 255);
-      b = ((b - 128) * cFactor + 128).clamp(0, 255);
+      r = ((r - 128) * cFactor + 128).clamp(0.0, 255.0);
+      g = ((g - 128) * cFactor + 128).clamp(0.0, 255.0);
+      b = ((b - 128) * cFactor + 128).clamp(0.0, 255.0);
     }
 
     p
@@ -3740,7 +3991,7 @@ Uint8List _proOfflineEnhancerIsolate(_EnhanceParams params) {
       ..b = b.round();
   }
 
-  // 4. Single Thresholded Sharpness Pass (Ginagamit ulit ang `smoothed` para tipid sa RAM!)
+  // 4. Single Thresholded Sharpness Pass (Pampalinaw ng mata at detalye)
   final double finalSharpAmount =
       (sharpAmount + params.sharpness).clamp(0.0, 1.4);
   if (finalSharpAmount > 0.05) {
@@ -3753,7 +4004,7 @@ Uint8List _proOfflineEnhancerIsolate(_EnhanceParams params) {
       final double diffG = bp.g.toDouble() - sp.g.toDouble();
       final double diffB = bp.b.toDouble() - sp.b.toDouble();
       final double mag = (diffR.abs() + diffG.abs() + diffB.abs()) / 3.0;
-      if (mag > 16.0) {
+      if (mag > 14.0) {
         bp
           ..r = (bp.r + diffR * finalSharpAmount).round().clamp(0, 255)
           ..g = (bp.g + diffG * finalSharpAmount).round().clamp(0, 255)
@@ -3762,7 +4013,7 @@ Uint8List _proOfflineEnhancerIsolate(_EnhanceParams params) {
     }
   }
 
-  // 5. Strength Blend (Ginagamit ulit ang `smoothed` bilang base imbes na mag-clone pa!)
+  // 5. Strength Blend
   if (s < 0.99) {
     final origIter = smoothed.iterator;
     final outIter = src.iterator;
@@ -3775,7 +4026,7 @@ Uint8List _proOfflineEnhancerIsolate(_EnhanceParams params) {
         ..b = (op.b * (1 - s) + ep.b * s).round().clamp(0, 255);
     }
   }
-  return Uint8List.fromList(img.encodeJpg(src, quality: 92));
+  return Uint8List.fromList(img.encodeJpg(src, quality: 94));
 }
 
 Uint8List _buildBeforeAfterCollageIsolate(List<Uint8List> pair) {
